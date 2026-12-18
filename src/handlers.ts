@@ -68,7 +68,7 @@ export async function publishHome(service:Reservations,slack:SlackCall,user:stri
 export async function action(service:Reservations,slack:SlackCall,body:SlackJSON,baseURL?:string,googleCalendarId?:string,professorGoogleId?:string,env?:Env) {
   const a=body.actions[0],user=body.user.id;
   try {
-    if(a.action_id.startsWith('wash_')){await washAction(service,slack,body);return;}
+    if(a.action_id.startsWith('wash_')||a.action_id==='wash1_mode'){await washAction(service,slack,body);return;}
     if(a.action_id.startsWith('res_')){await resourceAction(service,slack,body);return;}
     if(a.action_id.startsWith('tools_')){await toolsAction(service,slack,body,env);return;}
     if(a.action_id.startsWith('prof_')) {

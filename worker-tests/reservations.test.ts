@@ -346,6 +346,20 @@ describe('stirrer pools and optional washing rounds',()=>{
     view=washForm(resource,now,view,{action_id:'wash_gap',selected_option:{value:'5'}});const date=view.blocks.find((b:SlackJSON)=>b.block_id==='wash2_start_date').element.initial_date;expect(date).toBe('2030-01-07');
     expect(washBookings(view)).toHaveLength(2);view=washForm(resource,now,view,{action_id:'wash_count',selected_option:{value:'1'}});expect(washBookings(view)).toHaveLength(1);expect(JSON.stringify(view.blocks)).not.toContain('wash2_start_date');
   });
+  it('a wash can start now with a chosen length, and switching back restores the date fields',async()=>{
+    const resource=await service.resource('stirrer'),pool={wash_pool:{wash_pool:{selected_option:{value:'inside'}}}};
+    let view:SlackJSON=washForm(resource,now);expect(view.blocks.some((b:SlackJSON)=>b.block_id==='wash1_mode'&&b.dispatch_action)).toBe(true);
+    view=washForm(resource,now,{...view,state:{values:pool}},{action_id:'wash1_mode',selected_option:{value:'now'}});
+    expect(view.blocks.some((b:SlackJSON)=>b.block_id==='wash1_start_date')).toBe(false);expect(view.blocks.some((b:SlackJSON)=>b.block_id==='wash1_duration')).toBe(true);
+    const clock=now+90_500,[first]=washBookings({...view,state:{values:{...pool,wash1_duration:{wash1_duration:{selected_option:{value:'90'}}}}}},clock);
+    expect([first.start_at,first.end_at]).toEqual([now+120_000,now+120_000+90*60000]);expect(first.purpose).toBe('洗浄（1回目）');
+    view=washForm(resource,now,view,{action_id:'wash_count',selected_option:{value:'2'}});
+    expect(view.blocks.find((b:SlackJSON)=>b.block_id==='wash2_start_date').element.initial_date).toBe('2030-01-04');
+    expect(washBookings(view,clock)).toHaveLength(2);
+    view=washForm(resource,now,view,{action_id:'wash1_mode',selected_option:{value:'scheduled'}});expect(view.blocks.some((b:SlackJSON)=>b.block_id==='wash1_start_date')).toBe(true);
+    const routed=vi.fn(async(_m:string,_p:SlackJSON)=>({ok:true}));await action(service,routed,{actions:[{action_id:'wash1_mode',selected_option:{value:'now'}}],user:{id:'U1'},view:{...view,id:'V1',hash:'h'}});
+    expect(routed.mock.calls[0][0]).toBe('views.update');
+  });
   it.each([1,2])('saving a %i-round wash shows completion and sends each channel notice once across retries',async(count)=>{
     let view:SlackJSON=washForm(await service.resource('stirrer'),now);view.state={values:{wash_pool:{wash_pool:{selected_option:{value:'inside'}}},wash_count:{wash_count:{selected_option:{value:String(count)}}},wash_quantity:{wash_quantity:{selected_option:{value:'2'}}}}};
     view=washForm(await service.resource('stirrer'),now,view,{action_id:'wash_count',selected_option:{value:String(count)}});view.id='wash-view';
