@@ -14,11 +14,16 @@ import { professorCalendarAction } from './services/professor-batch';
 import {toolsAction} from './booking-tools-ui';
 import {extendBooking,maintenanceWarnings} from './services/booking-tools';
 import { deliver, logFailure, refreshOperations, refreshPanel } from './services/notifications';
-import { availabilityModal, bookingModal, button, cancelModal, finishModal, detail, homeView, listModal, notice, section, maintenanceDetail, maintenanceModal, purposeInput, option } from './ui';
+import { availabilityModal, bookingModal, followStart, button, cancelModal, finishModal, detail, homeView, listModal, notice, section, maintenanceDetail, maintenanceModal, purposeInput, option } from './ui';
 import type { Booking, Change, Operation, Receipt, Reservation, Resource, SlackCall, SlackJSON,Env } from './types';
 
+// Booking end fields may carry a "~n" block_id suffix so Slack shows a recalculated initial value.
+export function stateValue(view:SlackJSON,key:string):SlackJSON|undefined {
+  const values:Record<string,SlackJSON>=view.state?.values??{};
+  return values[key]?.[key]??Object.entries(values).find(([id])=>id.startsWith(key+'~'))?.[1]?.[key];
+}
 export function selected(view:SlackJSON,key:string,fallback:any='') {
-  const v=view.state?.values?.[key]?.[key]??{};
+  const v=stateValue(view,key)??{};
   return v.selected_date??v.selected_time??v.value??v.selected_option?.value??fallback;
 }
 export function parseBooking(view:SlackJSON,r:Resource):Booking {
@@ -28,7 +33,7 @@ export function parseBooking(view:SlackJSON,r:Resource):Booking {
     const directInput=!view.blocks?.some((b:SlackJSON)=>b.block_id==='purpose_choice');
     const room=selected(view,'location_choice');
     if(r.schedule_event&&!meetingRooms.includes(room))throw new BookingError('使用する部屋を選択してください。');
-    const time=(prefix:string)=>view.state?.values?.[`${prefix}_hour`]||view.state?.values?.[`${prefix}_minute`]
+    const time=(prefix:string)=>stateValue(view,`${prefix}_hour`)||stateValue(view,`${prefix}_minute`)
       ?`${selected(view,`${prefix}_hour`)}:${selected(view,`${prefix}_minute`)}`:selected(view,`${prefix}_time`);
     return {start_at:parseDate(selected(view,'start_date'),time('start')),
       end_at:parseDate(r.multi_day?selected(view,'end_date'):selected(view,'start_date'),time('end')),
@@ -63,7 +68,7 @@ export async function publishHome(service:Reservations,slack:SlackCall,user:stri
 export async function action(service:Reservations,slack:SlackCall,body:SlackJSON,baseURL?:string,googleCalendarId?:string,professorGoogleId?:string,env?:Env) {
   const a=body.actions[0],user=body.user.id;
   try {
-    if(a.action_id.startsWith('wash_')){await washAction(service,slack,body);return;}
+    if(a.action_id.startsWith('wash_')||a.action_id==='wash1_mode'){await washAction(service,slack,body);return;}
     if(a.action_id.startsWith('res_')){await resourceAction(service,slack,body);return;}
     if(a.action_id.startsWith('tools_')){await toolsAction(service,slack,body,env);return;}
     if(a.action_id.startsWith('prof_')) {
@@ -220,6 +225,11 @@ export async function action(service:Reservations,slack:SlackCall,body:SlackJSON
       if(a.action_id==='list_resource') { meta.resource=a.selected_option.value;meta.page=0; }
       if(['list_page','list_prev','list_next'].includes(a.action_id)) meta.page=Number(a.value);
       await slack('views.update',{view_id:body.view.id,hash:body.view.hash,view:await renderList(service,meta,user)});
+    } else if(['start_date','start_hour','start_minute'].includes(a.action_id)&&body.view?.callback_id==='save_booking') {
+      const old=body.view,meta=JSON.parse(old.private_metadata),resource=await service.resource(meta.resource);
+      const view=followStart(old,resource,key=>String(selected(old,key)),a.action_id);
+      if(view)try{await slack('views.update',{view_id:old.id,hash:old.hash,view});}
+      catch(error){if(!(error instanceof Error&&error.message==='slack_hash_conflict'))throw error;/* A newer edit already replaced the view. */}
     } else if(a.action_id==='purpose_choice') {
       const old=body.view;
       const meta=JSON.parse(old.private_metadata),resource=await service.resource(meta.resource);
@@ -247,7 +257,28 @@ export async function action(service:Reservations,slack:SlackCall,body:SlackJSON
   }
 }
 
-export async function submit(service:Reservations,slack:SlackCall,body:SlackJSON,afterCommit?:(receipt:Receipt)=>Promise<string>) {
+export type BookingCommit={receipt?:Receipt;booking?:Booking;error?:unknown};
+// Validates and saves a create/update booking. Run before acknowledging Slack so input
+// mistakes can be shown on the open modal instead of in a later message.
+export async function commitBooking(service:Reservations,slack:SlackCall,body:SlackJSON):Promise<BookingCommit> {
+  const view=body.view,meta=JSON.parse(view.private_metadata),user=body.user.id;let booking:Booking|undefined;
+  try {
+    const resource=await service.resource(meta.resource);
+    booking=parseBooking(view,resource);
+    const op:Operation=meta.reservation?'updated':'created';
+    const name=op==='created'?await memberName(service.db,slack,user):user;
+    return {booking,receipt:await service.change(meta.nonce,op,resource.id,user,name,booking,meta.reservation,meta.version)};
+  } catch(error) { return {booking,error}; }
+}
+// Maps a BookingError field to an input block of the booking modal (end fields may carry a "~n" suffix).
+export function errorBlock(view:SlackJSON,field:string):string {
+  const ids:string[]=(view.blocks??[]).filter((b:SlackJSON)=>b.type==='input').map((b:SlackJSON)=>String(b.block_id));
+  const find=(base:string)=>ids.find(id=>id===base||id.startsWith(base+'~'));
+  const alias:Record<string,string[]>={end_time:['end_hour','end_date'],end_date:['end_date','end_hour'],start_time:['start_hour'],purpose:['purpose','purpose_choice']};
+  for(const base of alias[field]??[field]){const id=find(base);if(id)return id;}
+  return find('start_date')??ids[0]??'start_date';
+}
+export async function submit(service:Reservations,slack:SlackCall,body:SlackJSON,afterCommit?:(receipt:Receipt)=>Promise<string>,pending?:Promise<BookingCommit>) {
   const view=body.view,meta=JSON.parse(view.private_metadata),user=body.user.id;
   const resultTarget=body.completion_external_id?{external_id:body.completion_external_id}:{view_id:view.id};
   const complete=async(message:string,title='操作が完了しました')=>{
@@ -267,9 +298,12 @@ export async function submit(service:Reservations,slack:SlackCall,body:SlackJSON
   const feedbackChannel=[service.operationsChannel,resource.channel_id].filter(Boolean).includes(meta.origin_channel)?meta.origin_channel:resource.channel_id;
   let booking:Booking|undefined,receipt;
   try {
+    if(pending){const out=await pending;booking=out.booking;if(!out.receipt)throw out.error;receipt=out.receipt;}
+    else {
     if(op!=='cancelled'&&!finishing&&!extending) booking=parseBooking(view,resource);
     const name=op==='created'?await memberName(service.db,slack,user):user;
     receipt=extending?await extendBooking(service,meta.nonce,user,meta.reservation,meta.version,meta.minutes):finishing?await service.finish(meta.nonce,user,meta.reservation,meta.version):await service.change(meta.nonce,op,resource.id,user,name,booking,meta.reservation,meta.version);
+    }
   } catch(error) {
     const message=error instanceof BookingError?error.message:'予約を保存できませんでした。少し待ってもう一度お試しください。';
     const blocks:SlackJSON[]=[section(message)];

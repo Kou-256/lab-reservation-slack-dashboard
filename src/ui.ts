@@ -1,4 +1,4 @@
-import { dateLabel, localParts, range } from './datetime';
+import { dateLabel, localParts, parseDate, range } from './datetime';
 import { purposeText, purposeMenu } from './purpose';
 import { presenterNames, meetingRooms, hasPresenters, sharedSchedule } from './meeting';
 import type { Change, Operation, Reservation, Resource, SlackJSON } from './types';
@@ -63,14 +63,15 @@ export const timeInputs=(prefix:string,label:string,time:string)=>[
   input(`${prefix}_minute`,`${label}（分・1分単位）`,{type:'static_select',options:Array.from({length:60},(_,n)=>option(`${String(n).padStart(2,'0')}分`,String(n).padStart(2,'0'))),initial_option:option(`${time.slice(3,5)}分`,time.slice(3,5))})
 ];
 export function bookingModal(resource:Resource,now:number,row?:Reservation,meta?:SlackJSON):SlackJSON {
-  const start=localParts(row?.start_at??(Math.floor(now/3_600_000)+1)*3_600_000);
-  const end=localParts(row?.end_at??(Math.floor(now/3_600_000)+2)*3_600_000);
+  const startAt=row?.start_at??(Math.floor(now/3_600_000)+1)*3_600_000,endAt=row?.end_at??(Math.floor(now/3_600_000)+2)*3_600_000;
+  const start={...localParts(startAt),ms:startAt},end={...localParts(endAt),ms:endAt};
   const choices:string[]=JSON.parse(resource.purpose_options);
   const freePurpose=choices.includes('自由入力');
   // Preserve legacy preset + supplemental text when reopening an existing booking.
   const choice=freePurpose&&(row?.purpose||row?.purpose_choice&&!choices.includes(row.purpose_choice))?'自由入力':row?.purpose_choice||(freePurpose?undefined:choices[0]);
-  const blocks:SlackJSON[]=[section(resource.name),input('start_date','開始日',{type:'datepicker',initial_date:start.date}),
-    ...timeInputs('start','開始時間',start.time)];
+  // Changing the start dispatches an action so the end can be moved after it automatically.
+  const blocks:SlackJSON[]=[section(resource.name),...[input('start_date','開始日',{type:'datepicker',initial_date:start.date}),
+    ...timeInputs('start','開始時間',start.time)].map(b=>({...b,dispatch_action:true}))];
   if(row&&!resource.schedule_event&&row.status==='active'&&row.start_at<now&&now<row.end_at)blocks.splice(1,0,
     section('もう使い終わった場合は、日時を入力せず下のボタンで終了できます。入力中の変更は保存されません。'),
     {type:'actions',elements:[ownerButton('今すぐ終了','finish',row),...(!isWashingBooking(row)?[ownerButton('あと30分','extend_30',row),ownerButton('あと1時間','extend_60',row)]:[])]});
@@ -101,7 +102,38 @@ export function bookingModal(resource:Resource,now:number,row?:Reservation,meta?
   else if(!choices.length) blocks.push(input('purpose',resource.schedule_event?'発表内容・備考':'用途',{type:'plain_text_input',max_length:300,...(purpose?{initial_value:purpose}:{})},true));
   if(!resource.schedule_event)blocks.push({type:'context',block_id:'shared_purpose_hint',elements:[plain(choices.length>=9999?'選択肢の上限に達しています。自由入力した内容は今回の予約に保存します。':'自由入力した用途は、予約確定後にこの設備の共通の選択肢へ追加されます。')]});
   return {type:'modal',callback_id:'save_booking',title:plain(row?(resource.schedule_event?'日程を変更':'予約を変更'):(resource.schedule_event?'日程を登録':'予約する')),submit:plain(row?'変更する':resource.schedule_event?'登録する':'予約する'),close:plain('戻る'),
-    private_metadata:JSON.stringify(meta??{resource:resource.id,reservation:row?.id,version:row?.version,nonce:crypto.randomUUID(),user_name:row?.slack_user_name}),blocks};
+    private_metadata:JSON.stringify(meta??{resource:resource.id,reservation:row?.id,version:row?.version,nonce:crypto.randomUUID(),user_name:row?.slack_user_name,start_at:start.ms,duration:end.ms-start.ms}),blocks};
+}
+// Moves the booking end along with the start. Changing the start date keeps the booking
+// length (the end date follows); changing only the time fixes an end that is not after the start.
+// Returns null when the view does not need to change.
+export function followStart(view:SlackJSON,resource:Resource,read:(key:string)=>string,changed='start_date'):SlackJSON|null {
+  const meta=JSON.parse(view.private_metadata??'{}');
+  let start:number,end:number;
+  const date=read('start_date');
+  try{start=parseDate(date,`${read('start_hour')}:${read('start_minute')}`);}catch{return null;}
+  try{end=parseDate(resource.multi_day?read('end_date'):date,`${read('end_hour')}:${read('end_minute')}`);}catch{end=-Infinity;}
+  const prev=Number(meta.start_at),saved=Number(meta.duration);
+  // Length before this change: the current end measured from the previous start.
+  const length=Number.isFinite(prev)&&end>prev?end-prev:saved>0?saved:3_600_000;
+  const keep=changed==='start_date'&&resource.multi_day;
+  let next=keep||end<=start?start+Math.min(Math.max(length,60_000),30*86_400_000):end;
+  // Single-day equipment keeps the end on the start date.
+  if(!resource.multi_day&&localParts(next).date!==date)next=parseDate(date,'23:59');
+  if(next<=start)next=end;
+  const metadata=JSON.stringify({...meta,start_at:start,duration:next>start?next-start:meta.duration});
+  if(next===end&&metadata===view.private_metadata)return null;
+  let blocks=view.blocks;
+  if(next!==end) {
+    const p=localParts(next),suffix='~'+Date.now().toString(36);
+    const values:Record<string,SlackJSON>={end_date:{initial_date:p.date},end_hour:{initial_option:option(`${p.time.slice(0,2)}時`,p.time.slice(0,2))},end_minute:{initial_option:option(`${p.time.slice(3,5)}分`,p.time.slice(3,5))}};
+    blocks=view.blocks.map((b:SlackJSON)=>{
+      const base=String(b.block_id??'').split('~')[0];
+      // A new block_id makes Slack drop the typed value and show the recalculated one.
+      return values[base]?{...b,block_id:base+suffix,element:{...b.element,...values[base]}}:b;
+    });
+  }
+  return {...Object.fromEntries(['type','title','submit','close','callback_id'].map(k=>[k,view[k]])),private_metadata:metadata,blocks};
 }
 export function cancelModal(row:Reservation,resource:Resource,origin:SlackJSON={}):SlackJSON {
   return {...notice('予約のキャンセル',`この予約をキャンセルしますか？\n\n${resource.name}\n${detail(row,resource.type==='quantity_resource')}`),
@@ -197,8 +229,8 @@ export function operationPanel(resources:Resource[],rows:Reservation[]=[],now=Da
     blocks.push(section(`${title}\n${currentStatus(r,rows,now)}\n次の予約：${upcoming}`));
     const controls:SlackJSON[]=[stopped?button(r.maintenance_kind==='fault'?'故障中・修理状況':'点検中・状況','maintenance_status',r.maintenance_id!):button('予約する','book',r.id),button('予約一覧・空き状況','list',r.id)];
     if(r.pools?.length&&!stopped)controls.push(button('🧼 洗浄を予約','wash_open',r.id));
-    const users=[...new Set(rows.filter(row=>row.resource_id===r.id&&row.status==='active'&&row.start_at<now&&now<row.end_at).map(row=>row.slack_user_id))];
-    if(users.length)controls.push({...button('今すぐ終了','finish_resource',r.id),visible_to_user_ids:users});
+    // Every equipment offers "end now"; the handler finds the presser's own in-use booking.
+    controls.push(button('今すぐ終了','finish_resource',r.id));
     if(r.maintenance_id&&r.type==='quantity_resource')controls.push(button('故障・点検の状況','maintenance_status',r.maintenance_id));
     blocks.push({type:'actions',elements:controls});
     blocks.push({type:'divider'});
