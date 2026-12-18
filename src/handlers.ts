@@ -14,11 +14,16 @@ import { professorCalendarAction } from './services/professor-batch';
 import {toolsAction} from './booking-tools-ui';
 import {extendBooking,maintenanceWarnings} from './services/booking-tools';
 import { deliver, logFailure, refreshOperations, refreshPanel } from './services/notifications';
-import { availabilityModal, bookingModal, button, cancelModal, finishModal, detail, homeView, listModal, notice, section, maintenanceDetail, maintenanceModal, purposeInput, option } from './ui';
+import { availabilityModal, bookingModal, followStart, button, cancelModal, finishModal, detail, homeView, listModal, notice, section, maintenanceDetail, maintenanceModal, purposeInput, option } from './ui';
 import type { Booking, Change, Operation, Receipt, Reservation, Resource, SlackCall, SlackJSON,Env } from './types';
 
+// Booking end fields may carry a "~n" block_id suffix so Slack shows a recalculated initial value.
+export function stateValue(view:SlackJSON,key:string):SlackJSON|undefined {
+  const values:Record<string,SlackJSON>=view.state?.values??{};
+  return values[key]?.[key]??Object.entries(values).find(([id])=>id.startsWith(key+'~'))?.[1]?.[key];
+}
 export function selected(view:SlackJSON,key:string,fallback:any='') {
-  const v=view.state?.values?.[key]?.[key]??{};
+  const v=stateValue(view,key)??{};
   return v.selected_date??v.selected_time??v.value??v.selected_option?.value??fallback;
 }
 export function parseBooking(view:SlackJSON,r:Resource):Booking {
@@ -28,7 +33,7 @@ export function parseBooking(view:SlackJSON,r:Resource):Booking {
     const directInput=!view.blocks?.some((b:SlackJSON)=>b.block_id==='purpose_choice');
     const room=selected(view,'location_choice');
     if(r.schedule_event&&!meetingRooms.includes(room))throw new BookingError('使用する部屋を選択してください。');
-    const time=(prefix:string)=>view.state?.values?.[`${prefix}_hour`]||view.state?.values?.[`${prefix}_minute`]
+    const time=(prefix:string)=>stateValue(view,`${prefix}_hour`)||stateValue(view,`${prefix}_minute`)
       ?`${selected(view,`${prefix}_hour`)}:${selected(view,`${prefix}_minute`)}`:selected(view,`${prefix}_time`);
     return {start_at:parseDate(selected(view,'start_date'),time('start')),
       end_at:parseDate(r.multi_day?selected(view,'end_date'):selected(view,'start_date'),time('end')),
@@ -220,6 +225,11 @@ export async function action(service:Reservations,slack:SlackCall,body:SlackJSON
       if(a.action_id==='list_resource') { meta.resource=a.selected_option.value;meta.page=0; }
       if(['list_page','list_prev','list_next'].includes(a.action_id)) meta.page=Number(a.value);
       await slack('views.update',{view_id:body.view.id,hash:body.view.hash,view:await renderList(service,meta,user)});
+    } else if(['start_date','start_hour','start_minute'].includes(a.action_id)&&body.view?.callback_id==='save_booking') {
+      const old=body.view,meta=JSON.parse(old.private_metadata),resource=await service.resource(meta.resource);
+      const view=followStart(old,resource,key=>String(selected(old,key)),Number(meta.duration));
+      if(view)try{await slack('views.update',{view_id:old.id,hash:old.hash,view});}
+      catch(error){if(!(error instanceof Error&&error.message==='slack_hash_conflict'))throw error;/* A newer edit already replaced the view. */}
     } else if(a.action_id==='purpose_choice') {
       const old=body.view;
       const meta=JSON.parse(old.private_metadata),resource=await service.resource(meta.resource);

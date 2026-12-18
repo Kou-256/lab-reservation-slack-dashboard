@@ -14,7 +14,7 @@ import {professorCalendarResponse,professorSetup,submitProfessorSubscription,syn
 import {submitTools} from './booking-tools-ui';
 import {sendDueReminders} from './services/reminders';
 import { BookingError } from './services/reservations';
-import { refreshHistorical, refreshOperations, refreshPanel } from './services/notifications';
+import { refreshEnded, refreshHistorical, refreshOperations, refreshPanel } from './services/notifications';
 import { calendarResponse, calendarSetupResponse } from './services/calendar';
 import { googleConfigured, seedGoogleSync, syncGooglePending, syncGoogleReservation } from './services/google-calendar';
 
@@ -22,7 +22,7 @@ export default {
   async scheduled(_event:ScheduledController,env:Env):Promise<void> {
     if(env.RESTORE_MODE==='1')return;
     // Keep background API work bounded; successful bookings still push immediately.
-    const jobs=await Promise.allSettled([refreshResourceHistory(new Reservations(env.DB),slackClient(env.SLACK_BOT_TOKEN)),syncGooglePending(env,1),syncProfessorPending(env,1),sendDueReminders(new Reservations(env.DB),slackClient(env.SLACK_BOT_TOKEN)),refreshProfessor(env.DB,slackClient(env.SLACK_BOT_TOKEN)),env.OPERATIONS_CHANNEL_ID?refreshOperations(new Reservations(env.DB,Date.now,env.OPERATIONS_CHANNEL_ID),slackClient(env.SLACK_BOT_TOKEN)):Promise.resolve(),env.SCHEDULE_CHANNEL_ID?refreshOperations(new Reservations(env.DB,Date.now,env.SCHEDULE_CHANNEL_ID,true),slackClient(env.SLACK_BOT_TOKEN)):Promise.resolve()]);
+    const jobs=await Promise.allSettled([refreshResourceHistory(new Reservations(env.DB),slackClient(env.SLACK_BOT_TOKEN)),syncGooglePending(env,1),syncProfessorPending(env,1),sendDueReminders(new Reservations(env.DB),slackClient(env.SLACK_BOT_TOKEN)),refreshEnded(new Reservations(env.DB),slackClient(env.SLACK_BOT_TOKEN)),refreshProfessor(env.DB,slackClient(env.SLACK_BOT_TOKEN)),env.OPERATIONS_CHANNEL_ID?refreshOperations(new Reservations(env.DB,Date.now,env.OPERATIONS_CHANNEL_ID),slackClient(env.SLACK_BOT_TOKEN)):Promise.resolve(),env.SCHEDULE_CHANNEL_ID?refreshOperations(new Reservations(env.DB,Date.now,env.SCHEDULE_CHANNEL_ID,true),slackClient(env.SLACK_BOT_TOKEN)):Promise.resolve()]);
     jobs.forEach((job,index)=>{if(job.status==='rejected')console.error(JSON.stringify({kind:'background_job_failed',job:index}));});
   },
   async fetch(request:Request,env:Env,ctx:ExecutionContext):Promise<Response> {

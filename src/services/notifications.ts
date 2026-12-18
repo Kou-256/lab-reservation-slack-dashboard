@@ -1,6 +1,7 @@
 import {localParts} from '../datetime';
 import {sharedSchedule} from '../meeting';
-import type { Change, Receipt, SlackCall } from '../types';
+import type { Change, Receipt, Reservation, SlackCall } from '../types';
+import { clearReminderControls } from './reminders';
 import { detail, editButton, isWashingBooking, notification, operationPanel, panel, plain, schedulePanel, section } from '../ui';
 import { Reservations } from './reservations';
 
@@ -71,6 +72,35 @@ export async function refreshHistorical(service:Reservations,slack:SlackCall,res
     for(const row of latest.values())if(row.operation!=='created')try {await refreshOriginal(service,slack,row);}catch(error){if(!(error instanceof Error&&error.message==='slack_message_not_found'))throw error;}
   }
   return {updated:count,missing:missing.size,...(limit===undefined?{}:{next_offset})};
+}
+// Once a booking passes its scheduled end, re-render its Slack messages so the
+// end-now / extend / edit buttons disappear. Each booking version is handled once.
+export async function refreshEnded(service:Reservations,slack:SlackCall,limit=3) {
+  const now=service.clock();
+  const rows=(await service.db.prepare(`SELECT b.* FROM reservations b WHERE b.status='active' AND b.end_at<=? AND b.end_at>?
+    AND NOT EXISTS(SELECT 1 FROM ended_message_refreshes e WHERE e.reservation_id=b.id AND e.version=b.version)
+    ORDER BY b.end_at,b.id LIMIT ?`).bind(now,now-86_400_000,limit).all<Reservation>()).results;
+  for(const row of rows) {
+    const claimed=await service.db.prepare('INSERT INTO ended_message_refreshes VALUES(?,?,?) ON CONFLICT DO NOTHING RETURNING reservation_id').bind(row.id,row.version,now).first();
+    if(!claimed)continue;
+    try {
+      const resource=await service.resource(row.resource_id);
+      const sent=(await service.db.prepare(`SELECT p.*,n.message_ts FROM processed_requests p JOIN notifications n USING(request_key)
+        WHERE p.reservation_id=? AND n.status='sent' AND n.message_ts IS NOT NULL ORDER BY p.processed_at,p.request_key`).bind(row.id).all<Receipt&{message_ts:string}>()).results;
+      for(const m of sent) {
+        const c=JSON.parse(m.payload) as Change;const channel=c.resource.channel_id;c.resource=resource;
+        try{await slack('chat.update',{channel,ts:m.message_ts,...notification(m.operation,c,now,m.slack_user_id)});}
+        catch(error){if(!(error instanceof Error&&error.message==='slack_message_not_found'))throw error;}
+      }
+      const latest=sent.at(-1);
+      if(latest&&latest.operation!=='created')try{await refreshOriginal(service,slack,latest);}catch(error){if(!(error instanceof Error&&error.message==='slack_message_not_found'))throw error;}
+      await clearReminderControls(service,slack,row,resource);
+    } catch(error) {
+      // Release the claim so the next cron run can retry.
+      await service.db.prepare('DELETE FROM ended_message_refreshes WHERE reservation_id=? AND version=?').bind(row.id,row.version).run();
+      throw error;
+    }
+  }
 }
 async function refreshOriginal(service:Reservations,slack:SlackCall,receipt:Receipt) {
   const original=await service.db.prepare(`SELECT p.payload,n.message_ts FROM processed_requests p JOIN notifications n USING(request_key)

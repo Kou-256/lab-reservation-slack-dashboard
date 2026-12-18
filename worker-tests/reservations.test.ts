@@ -14,10 +14,10 @@ import { Reservations } from '../src/services/reservations';
 import {extendBooking,maintenanceWarnings,reusableBookings,editPurpose,calendarStatus} from '../src/services/booking-tools';
 import {setReminders,sendDueReminders} from '../src/services/reminders';
 import {toolsAction,submitTools} from '../src/booking-tools-ui';
-import { deliver, refreshHistorical, refreshOperations, refreshPanel } from '../src/services/notifications';
+import { deliver, refreshEnded, refreshHistorical, refreshOperations, refreshPanel } from '../src/services/notifications';
 import { action, checkAvailability, parseBooking, publishHome, submit, submitSettings, submitRepair } from '../src/handlers';
 import { saveMaintenance, cancelMaintenance, addRepairUpdate, repairUpdates } from '../src/services/maintenance';
-import { bookingModal, listModal, currentStatus, notification, operationPanel, panel, schedulePanel, maintenanceModal, maintenanceDetail } from '../src/ui';
+import { bookingModal, followStart, listModal, currentStatus, notification, operationPanel, panel, schedulePanel, maintenanceModal, maintenanceDetail } from '../src/ui';
 import { verifySlack } from '../src/signature';
 import { calendarICS, calendarResponse, calendarRows, calendarSetupResponse, subscriptionToken, changeSubscription, weekBounds } from '../src/services/calendar';
 import { googleEvent, googleEventId, syncGoogleReservation, seedGoogleSync } from '../src/services/google-calendar';
@@ -77,11 +77,12 @@ beforeAll(async()=>{
   for(const statement of (await readFile('migrations/0025_dashboard_devices.sql','utf8')).replace(/^--.*$/gm,'').split(';').filter(s=>s.trim()))await db.prepare(statement).run();
   await db.prepare((await readFile('migrations/0026_dashboard_read_index.sql','utf8')).replace(/^--.*$/gm,'')).run();
   for(const statement of (await readFile('migrations/0027_dashboard_pin_events.sql','utf8')).replace(/^--.*$/gm,'').split(';').filter(s=>s.trim()))await db.prepare(statement).run();
+  for(const statement of (await readFile('migrations/0028_ended_message_refresh.sql','utf8')).replace(/^--.*$/gm,'').split(';').filter(s=>s.trim()))await db.prepare(statement).run();
 },30000);
 afterAll(async()=>{await mf?.dispose();});
 beforeEach(async()=>{
   await db.batch(['dashboard_pin_events','dashboard_devices','dashboard_operations','dashboard_auth_attempts','dashboard_members'].map(t=>db.prepare(`DELETE FROM ${t}`)));
-  await db.batch(['wash_batches','resource_display_sync','resource_changes','reminder_preferences','reminder_preference_requests','reminder_deliveries','purpose_hidden','purpose_edits','professor_google_sync','professor_calendar_subscriptions','professor_day_batches','professor_day_requests','professor_days','professor_panels','meeting_creations','schedule_attendance','schedule_edits','schedule_sessions','schedule_settings','member_names','maintenance_updates','maintenance_periods','google_calendar_sync','calendar_subscriptions','operation_panels','notifications','processed_requests','panel_messages','reservations','resources'].map(t=>db.prepare(`DELETE FROM ${t}`)));
+  await db.batch(['ended_message_refreshes','wash_batches','resource_display_sync','resource_changes','reminder_preferences','reminder_preference_requests','reminder_deliveries','purpose_hidden','purpose_edits','professor_google_sync','professor_calendar_subscriptions','professor_day_batches','professor_day_requests','professor_days','professor_panels','meeting_creations','schedule_attendance','schedule_edits','schedule_sessions','schedule_settings','member_names','maintenance_updates','maintenance_periods','google_calendar_sync','calendar_subscriptions','operation_panels','notifications','processed_requests','panel_messages','reservations','resources'].map(t=>db.prepare(`DELETE FROM ${t}`)));
   for(const [id,type,capacity,channel] of [['room','exclusive_room',1,'CROOM'],['stirrer','quantity_resource',8,'CSTIR']]) {
     await db.prepare('INSERT INTO resources(id,channel_id,name,type,capacity,created_at,updated_at) VALUES(?,?,?,?,?,?,?)').bind(id,channel,id==='room'?'測定室A':'スターラー',type,capacity,now,now).run();
     await db.prepare('INSERT INTO panel_messages VALUES(?,?,?,?,?)').bind(id,channel,'123.4',now,now).run();
@@ -590,10 +591,10 @@ describe('finish equipment use now',()=>{
     expect(results.filter(r=>r.status==='fulfilled')).toHaveLength(1);expect((await service.owned(r.reservation_id,'U1')).version).toBe(2);
     expect((await db.prepare("SELECT * FROM processed_requests WHERE operation='updated'").all()).results).toHaveLength(1);
   });
-  it('central panel and own list show the shortcut only while in use',async()=>{
+  it('central panel always shows the shortcut and own list shows it only while in use',async()=>{
     const r=await change('ui-finish'),row=await service.owned(r.reservation_id,'U1'),resources=await service.resources();
     expect(JSON.stringify(operationPanel(resources,[row],at(11)))).toContain('finish_resource');
-    expect(JSON.stringify(operationPanel(resources,[row],at(9)))).not.toContain('finish_resource');
+    expect(JSON.stringify(operationPanel(resources,[row],at(9)))).toContain('finish_resource');
     const {listModal}=await import('../src/ui');expect(JSON.stringify(listModal([row],resources,{mine:true,viewer:'U1',now:at(11)}))).toContain('今すぐ終了');
     expect(JSON.stringify(listModal([row],resources,{mine:true,viewer:'U1',now:at(9)}))).not.toContain('今すぐ終了');
   });
@@ -615,13 +616,13 @@ describe('finish equipment use now',()=>{
     expect(panelButtons(bookingModal(resource,at(9),row)).some(b=>b.action_id==='finish')).toBe(false);
     expect(panelButtons(bookingModal({...resource,schedule_event:1},at(11),row)).some(b=>b.action_id==='finish')).toBe(false);
   });
-  it('shared buttons restrict visibility to the reservation owner and central finish restricts current users',async()=>{
+  it('shared buttons restrict visibility to the reservation owner and central finish is offered on every equipment',async()=>{
     const a=await change('visible-own',booking(10,14,3),'stirrer'),b=await change('visible-other',booking(10,14,4),'stirrer','U2');
     const content=notification('created',JSON.parse(a.payload),at(11));expect(panelButtons(content).some(b=>b.action_id==='finish')).toBe(true);
     for(const button of panelButtons(content).filter(b=>['edit','cancel','finish'].includes(b.action_id)))expect(button.visible_to_user_ids).toEqual(['U1']);
     expect(panelButtons(notification('created',JSON.parse(a.payload),at(15))).some(b=>['edit','cancel','finish'].includes(b.action_id))).toBe(false);
     const rows=[await service.owned(a.reservation_id,'U1'),await service.owned(b.reservation_id,'U2')];
-    const finish=panelButtons(operationPanel(await service.resources(),rows,at(11))).find(b=>b.action_id==='finish_resource');expect(finish!.visible_to_user_ids.sort()).toEqual(['U1','U2']);
+    expect(panelButtons(operationPanel(await service.resources(),rows,at(11))).filter(b=>b.action_id==='finish_resource').map(b=>b.value).sort()).toEqual(['room','stirrer']);
   });
   it('all configured equipment and rooms use the same owner-checked finish path',async()=>{
     for(const id of ['dark_room','cryostat','sem_edx','furnace_blue','furnace_silver','furnace_light_blue','printer_3d','centrifuge','job_room','storage_room']){
@@ -922,6 +923,33 @@ describe('notifications after commit',()=>{
     await Promise.all([deliver(service,slack,r),deliver(new Reservations(db,()=>now),slack,await change('a'))]);
     expect(slack.mock.calls.filter(x=>x[0]==='chat.postMessage')).toHaveLength(1);
     expect(slack.mock.calls.find(x=>x[0]==='chat.postMessage')?.[1].channel).toBe('CROOM');
+  });
+  it('ended bookings lose end-now and extend buttons in channel notices and reminder DMs once',async()=>{
+    const r=await change('ended-a',booking(10,12)),slack=client();service.clock=()=>at(11);await deliver(service,slack,r);
+    expect(JSON.stringify(slack.mock.calls.find(c=>c[0]==='chat.postMessage')![1].blocks)).toContain('今すぐ終了');
+    await db.prepare("INSERT INTO reminder_deliveries(reservation_id,version,kind,slack_user_id,status,created_at,error,channel_id,message_ts) VALUES(?,1,'before','U1','sent',?,NULL,'DU1','dm.1')").bind(r.reservation_id,at(11)).run();
+    slack.mockClear();await refreshEnded(service,slack);expect(slack).not.toHaveBeenCalled();
+    service.clock=()=>at(12)+60000;await refreshEnded(service,slack);await refreshEnded(service,slack);
+    const updates=slack.mock.calls.filter(c=>c[0]==='chat.update');
+    expect(updates.map(c=>c[1].ts).sort()).toEqual(['999.1','dm.1']);
+    for(const [,p] of updates)expect(p.blocks.flatMap((b:SlackJSON)=>b.elements??[]).map((e:SlackJSON)=>e.action_id).filter((id:string)=>['finish','extend_30','extend_60','edit','cancel'].includes(id))).toEqual([]);
+  });
+  it('moving the booking start pushes the end after it, and the suffixed end fields still submit',async()=>{
+    const resource=await service.resource('room'),view=bookingModal(resource,now);
+    expect(view.blocks.filter((b:SlackJSON)=>['start_date','start_hour','start_minute'].includes(b.block_id)).every((b:SlackJSON)=>b.dispatch_action)).toBe(true);
+    const state:Record<string,string>={start_date:'2030-01-02',end_date:'2030-01-02',start_hour:'15',start_minute:'30',end_hour:'02',end_minute:'00'};
+    const next=followStart(view,resource,k=>state[k]??'',2*3_600_000)!;
+    const end=(v:SlackJSON,id:string)=>v.blocks.find((b:SlackJSON)=>String(b.block_id).startsWith(id+'~'));
+    expect([end(next,'end_hour').element.initial_option.value,end(next,'end_minute').element.initial_option.value]).toEqual(['17','30']);
+    expect(followStart(view,resource,k=>({...state,end_hour:'18'})[k]??'')).toBeNull();
+    const late=followStart(view,resource,k=>({...state,start_hour:'23'})[k]??'',2*3_600_000)!;
+    expect([end(late,'end_date').element.initial_date,end(late,'end_hour').element.initial_option.value]).toEqual(['2030-01-03','01']);
+    const single={...resource,multi_day:0},clamped=followStart(bookingModal(single,now),single,k=>({...state,start_hour:'23'})[k]??'',2*3_600_000)!;
+    expect([end(clamped,'end_hour').element.initial_option.value,end(clamped,'end_minute').element.initial_option.value]).toEqual(['23','59']);
+    const pick=(value:string)=>({selected_option:{value}});
+    const submitted={...next,state:{values:{start_date:{start_date:{selected_date:'2030-01-02'}},start_hour:{start_hour:pick('15')},start_minute:{start_minute:pick('30')},
+      [end(next,'end_date').block_id]:{end_date:{selected_date:'2030-01-02'}},[end(next,'end_hour').block_id]:{end_hour:pick('17')},[end(next,'end_minute').block_id]:{end_minute:pick('30')},purpose:{purpose:{value:'PL測定'}}}}};
+    expect(parseBooking(submitted,resource).end_at).toBe(Date.parse('2030-01-02T17:30:00+09:00'));
   });
   it('edit snapshots include quantity, purpose, dates and stay unchanged on replay',async()=>{
     const first=await change('a',booking(10,12,2),'stirrer');
@@ -1564,6 +1592,7 @@ describe('central operation panel and compatibility',()=>{
     expect(content.blocks[roomIndex+1].elements.map((b:SlackJSON)=>[b.text.text,b.action_id,b.value])).toEqual([['予約する','book','room'],['予約一覧・空き状況','list','room'],['今すぐ終了','finish_resource','room']]);
     const stirrer=content.blocks.find((b:SlackJSON)=>b.text?.text?.includes('スターラー'));
     expect(stirrer.text.text).toContain('使用中：3 / 8台');expect(stirrer.text.text).toContain('次の予約：01/02 14:00 ～ 16:00・2台');
+    expect(operationPanel(await current.resources(),[],at(11)).blocks.flatMap((b:SlackJSON)=>b.elements??[]).filter((e:SlackJSON)=>e.action_id==='finish_resource').map((e:SlackJSON)=>e.value).sort()).toEqual(['room','stirrer']);
     const boundary=operationPanel(await current.resources(),await current.list(),at(12));
     expect(boundary.blocks.find((b:SlackJSON)=>b.text?.text?.includes('測定室A'))!.text.text).toContain('\n空き\n次の予約：01/02 13:00');
     expect(content.blocks.length).toBeLessThanOrEqual(50);
