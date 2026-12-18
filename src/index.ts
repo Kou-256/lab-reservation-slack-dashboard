@@ -5,7 +5,7 @@ import type { Env, SlackJSON } from './types';
 import { verifySlack } from './signature';
 import { slackClient } from './services/slack';
 import { Reservations } from './services/reservations';
-import { action, checkAvailability, publishHome, submit, submitSettings, submitRepair } from './handlers';
+import { action, checkAvailability, commitBooking, errorBlock, publishHome, submit, submitSettings, submitRepair, type BookingCommit } from './handlers';
 import { notice } from './ui';
 import { submitMeeting } from './services/meetings';
 import { parseProfessor, refreshProfessor, submitProfessor } from './services/professor';
@@ -134,8 +134,15 @@ export default {
       const meta=JSON.parse(body.view.private_metadata);
       // response_action may replace the submitted view ID. Address the acknowledged view by a stable external ID.
       const completionId=meta.return_view?'booking-result-'+crypto.randomUUID():undefined;
+      // Save create/update before acknowledging, so a wrong input is shown on the open modal.
+      let pending:Promise<BookingCommit>|undefined;
+      if(body.view.callback_id==='save_booking') {
+        pending=commitBooking(service,slack,body);
+        const early=await Promise.race([pending,new Promise<undefined>(resolve=>setTimeout(resolve,2200))]);
+        if(early?.error instanceof BookingError)return Response.json({response_action:'errors',errors:{[errorBlock(body.view,early.error.field)]:early.error.message}});
+      }
       if(completionId)body.completion_external_id=completionId;
-      run(submit(service,slack,body,receipt=>syncGoogleReservation(env,receipt.reservation_id)));
+      run(submit(service,slack,body,receipt=>syncGoogleReservation(env,receipt.reservation_id),pending));
       return Response.json(completionId?{response_action:'update',view:{...notice('保存中','予定を更新しています…'),external_id:completionId}}:{response_action:'clear'});
     }
     return new Response('');

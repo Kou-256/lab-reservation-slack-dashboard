@@ -10,12 +10,12 @@ import {scheduleAudit,scheduleAuditAction} from '../src/services/schedule-audit'
 import { afterAll,beforeAll,beforeEach,describe,it,expect,vi } from 'vitest';
 import { Miniflare } from 'miniflare';
 import { readFile } from 'node:fs/promises';
-import { Reservations } from '../src/services/reservations';
+import { BookingError, Reservations } from '../src/services/reservations';
 import {extendBooking,maintenanceWarnings,reusableBookings,editPurpose,calendarStatus} from '../src/services/booking-tools';
 import {setReminders,sendDueReminders} from '../src/services/reminders';
 import {toolsAction,submitTools} from '../src/booking-tools-ui';
 import { deliver, refreshEnded, refreshHistorical, refreshOperations, refreshPanel } from '../src/services/notifications';
-import { action, checkAvailability, parseBooking, publishHome, submit, submitSettings, submitRepair } from '../src/handlers';
+import { action, checkAvailability, commitBooking, errorBlock, parseBooking, publishHome, submit, submitSettings, submitRepair } from '../src/handlers';
 import { saveMaintenance, cancelMaintenance, addRepairUpdate, repairUpdates } from '../src/services/maintenance';
 import { bookingModal, followStart, listModal, currentStatus, notification, operationPanel, panel, schedulePanel, maintenanceModal, maintenanceDetail } from '../src/ui';
 import { verifySlack } from '../src/signature';
@@ -934,22 +934,41 @@ describe('notifications after commit',()=>{
     expect(updates.map(c=>c[1].ts).sort()).toEqual(['999.1','dm.1']);
     for(const [,p] of updates)expect(p.blocks.flatMap((b:SlackJSON)=>b.elements??[]).map((e:SlackJSON)=>e.action_id).filter((id:string)=>['finish','extend_30','extend_60','edit','cancel'].includes(id))).toEqual([]);
   });
-  it('moving the booking start pushes the end after it, and the suffixed end fields still submit',async()=>{
-    const resource=await service.resource('room'),view=bookingModal(resource,now);
+  it('changing the start date carries the end date along, and a start time past the end pushes the end',async()=>{
+    const resource=await service.resource('room'),row=await service.owned((await change('follow',booking(10,12))).reservation_id,'U1'),view=bookingModal(resource,now,row);
     expect(view.blocks.filter((b:SlackJSON)=>['start_date','start_hour','start_minute'].includes(b.block_id)).every((b:SlackJSON)=>b.dispatch_action)).toBe(true);
-    const state:Record<string,string>={start_date:'2030-01-02',end_date:'2030-01-02',start_hour:'15',start_minute:'30',end_hour:'02',end_minute:'00'};
-    const next=followStart(view,resource,k=>state[k]??'',2*3_600_000)!;
+    const state:Record<string,string>={start_date:'2030-01-02',end_date:'2030-01-02',start_hour:'10',start_minute:'00',end_hour:'12',end_minute:'00'};
+    const read=(over:Record<string,string>)=>(k:string)=>({...state,...over})[k]??'';
     const end=(v:SlackJSON,id:string)=>v.blocks.find((b:SlackJSON)=>String(b.block_id).startsWith(id+'~'));
-    expect([end(next,'end_hour').element.initial_option.value,end(next,'end_minute').element.initial_option.value]).toEqual(['17','30']);
-    expect(followStart(view,resource,k=>({...state,end_hour:'18'})[k]??'')).toBeNull();
-    const late=followStart(view,resource,k=>({...state,start_hour:'23'})[k]??'',2*3_600_000)!;
+    const moved=followStart(view,resource,read({start_date:'2030-01-05'}),'start_date')!;
+    expect([end(moved,'end_date').element.initial_date,end(moved,'end_hour').element.initial_option.value]).toEqual(['2030-01-05','12']);
+    const pushed=followStart(view,resource,read({start_hour:'15',start_minute:'30'}),'start_hour')!;
+    expect([end(pushed,'end_hour').element.initial_option.value,end(pushed,'end_minute').element.initial_option.value]).toEqual(['17','30']);
+    const kept=followStart(view,resource,read({start_hour:'11'}),'start_hour')!;
+    expect(kept.blocks.some((b:SlackJSON)=>String(b.block_id).includes('~'))).toBe(false);expect(JSON.parse(kept.private_metadata).start_at).toBe(at(11));
+    const late=followStart(view,resource,read({start_hour:'23'}),'start_hour')!;
     expect([end(late,'end_date').element.initial_date,end(late,'end_hour').element.initial_option.value]).toEqual(['2030-01-03','01']);
-    const single={...resource,multi_day:0},clamped=followStart(bookingModal(single,now),single,k=>({...state,start_hour:'23'})[k]??'',2*3_600_000)!;
+    const single={...resource,multi_day:0},clamped=followStart(bookingModal(single,now,row),single,read({start_hour:'23'}),'start_hour')!;
     expect([end(clamped,'end_hour').element.initial_option.value,end(clamped,'end_minute').element.initial_option.value]).toEqual(['23','59']);
     const pick=(value:string)=>({selected_option:{value}});
-    const submitted={...next,state:{values:{start_date:{start_date:{selected_date:'2030-01-02'}},start_hour:{start_hour:pick('15')},start_minute:{start_minute:pick('30')},
-      [end(next,'end_date').block_id]:{end_date:{selected_date:'2030-01-02'}},[end(next,'end_hour').block_id]:{end_hour:pick('17')},[end(next,'end_minute').block_id]:{end_minute:pick('30')},purpose:{purpose:{value:'PL測定'}}}}};
+    const submitted={...pushed,state:{values:{start_date:{start_date:{selected_date:'2030-01-02'}},start_hour:{start_hour:pick('15')},start_minute:{start_minute:pick('30')},
+      [end(pushed,'end_date').block_id]:{end_date:{selected_date:'2030-01-02'}},[end(pushed,'end_hour').block_id]:{end_hour:pick('17')},[end(pushed,'end_minute').block_id]:{end_minute:pick('30')},purpose:{purpose:{value:'PL測定'}}}}};
     expect(parseBooking(submitted,resource).end_at).toBe(Date.parse('2030-01-02T17:30:00+09:00'));
+  });
+  it('a wrong booking input is reported for the open modal without saving or messaging',async()=>{
+    const resource=await service.resource('room'),view=bookingModal(resource,now),slack=client();
+    const pick=(value:string)=>({selected_option:{value}});
+    const values={start_date:{start_date:{selected_date:'2030-01-02'}},start_hour:{start_hour:pick('12')},start_minute:{start_minute:pick('00')},
+      end_date:{end_date:{selected_date:'2030-01-02'}},end_hour:{end_hour:pick('10')},end_minute:{end_minute:pick('00')},purpose:{purpose:{value:'PL測定'}}};
+    const out=await commitBooking(service,slack,{user:{id:'U1'},view:{...view,state:{values}}});
+    expect(out.receipt).toBeUndefined();expect(out.error).toBeInstanceOf(BookingError);
+    const field=errorBlock(view,(out.error as BookingError).field);
+    expect(view.blocks.some((b:SlackJSON)=>b.type==='input'&&b.block_id===field)).toBe(true);
+    expect(await service.list()).toHaveLength(0);expect(slack.mock.calls.some(c=>c[0]==='chat.postEphemeral')).toBe(false);
+    const moved=followStart(view,resource,k=>({start_date:'2030-01-05',start_hour:'01',start_minute:'00',end_date:'2030-01-01',end_hour:'02',end_minute:'00'} as Record<string,string>)[k],'start_date')!;
+    expect(errorBlock(moved,'end_time')).toMatch(/^end_hour~/);
+    const ok=await commitBooking(service,slack,{user:{id:'U1'},view:{...view,state:{values:{...values,end_hour:{end_hour:pick('14')}}}}});
+    expect(ok.receipt?.operation).toBe('created');
   });
   it('edit snapshots include quantity, purpose, dates and stay unchanged on replay',async()=>{
     const first=await change('a',booking(10,12,2),'stirrer');
